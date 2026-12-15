@@ -1,0 +1,114 @@
+name: Wake Up Streamlit App
+
+on:
+  schedule:
+    # UTCで指定（日本時間 JST = UTC + 9時間）
+    # UTC 20:00 / 04:00 / 12:00 = 日本時間 05:00（朝5時）/ 13:00（昼13時）/ 21:00（夜21時）
+    # 8時間おきに起動することで、Streamlit Cloudの約12時間スリープを防ぎます
+    - cron: "0 20,4,12 * * *"
+  # GitHubの「Actions」タブから手動でテスト実行できるようにする
+  workflow_dispatch:
+
+jobs:
+  wake-up:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright and Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Wake up Streamlit app
+        env:
+          STREAMLIT_APP_URL: ${{ vars.STREAMLIT_APP_URL }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import sys
+          import time
+          from playwright.sync_api import sync_playwright
+
+          # GitHubの Variables に STREAMLIT_APP_URL を設定するか、
+          # 下の DEFAULT_APP_URL にご自身の "https://〇〇.streamlit.app" を直接書いても動作します
+          DEFAULT_APP_URL = ""
+          url = (os.environ.get("STREAMLIT_APP_URL") or DEFAULT_APP_URL).strip()
+
+          if not url or not url.startswith("https://") or "〇〇" in url:
+              print(
+                  "エラー: STREAMLIT_APP_URL が設定されていません。\n"
+                  "GitHubリポジトリの Settings > Secrets and variables > Actions > Variables で "
+                  "STREAMLIT_APP_URL にアプリURL（例: https://your-app.streamlit.app）を登録するか、"
+                  "wake.yml 内の DEFAULT_APP_URL に直接URLを記入してください。",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          def find_wake_button(page):
+              targets = [page] + list(page.frames)
+              for target in targets:
+                  for locator in (
+                      target.get_by_role("button", name=re.compile(r"get this app back up", re.I)),
+                      target.locator('[data-testid*="wakeup-button"]'),
+                  ):
+                      try:
+                          if locator.count() > 0 and locator.first.is_visible():
+                              return locator.first
+                      except Exception:
+                          continue
+              return None
+
+          def has_streamlit_app(page):
+              targets = [page] + list(page.frames)
+              for target in targets:
+                  try:
+                      if target.locator(".stApp").count() > 0:
+                          return True
+                  except Exception:
+                      continue
+              return False
+
+          def wait_for_streamlit_app(page, timeout_sec: int) -> bool:
+              deadline = time.time() + timeout_sec
+              while time.time() < deadline:
+                  if has_streamlit_app(page):
+                      return True
+                  page.wait_for_timeout(2000)
+              return False
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              page = browser.new_page()
+              try:
+                  print(f"アクセス中: {url}")
+                  page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                  page.wait_for_timeout(8_000)
+
+                  wake_btn = find_wake_button(page)
+                  if wake_btn is not None:
+                      print("スリープ状態を検知しました。起動ボタンをクリックします...")
+                      wake_btn.click()
+                      if wait_for_streamlit_app(page, timeout_sec=90):
+                          page.wait_for_timeout(10_000)
+                          print("アプリの起動を確認しました！")
+                      else:
+                          print("起動ボタンを押しましたが、時間内にアプリ本体が表示されませんでした。", file=sys.stderr)
+                          sys.exit(1)
+                  else:
+                      print("アプリはすでに起動中です。接続を確認します...")
+                      if wait_for_streamlit_app(page, timeout_sec=30):
+                          page.wait_for_timeout(5_000)
+                          print("アプリの稼働・接続を確認しました！")
+                      else:
+                          print("アプリ本体 (.stApp) の読み込みを確認できませんでした。", file=sys.stderr)
+                          sys.exit(1)
+              finally:
+                  browser.close()
+          PY
