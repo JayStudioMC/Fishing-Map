@@ -10,6 +10,7 @@ import urllib.request
 import folium
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from streamlit_folium import st_folium
 
 st.set_page_config(page_title="Anglers ポイント検索", layout="wide")
@@ -162,6 +163,49 @@ def fetch_catches(
     return all_catches, fetched_pages, hit_page_limit, error_message
 
 
+def build_web_open_link(area_id: object) -> str | None:
+    """AnglersのエリアページをスマホのWebブラウザで開くためのリダイレクト用相対URLを返す。"""
+    if area_id is None:
+        return None
+    area_id_str = str(area_id).strip()
+    if not area_id_str.isdigit():
+        return None
+    return f"./?open_area={area_id_str}"
+
+
+def render_anglers_web_redirect(area_id: str) -> None:
+    """iOS Universal Links / Android App Linksの発火を避けつつAnglersのWeb版へ遷移させる。"""
+    target_url = f"https://anglers.jp/areas/{area_id}"
+    target_url_json = json.dumps(target_url)
+
+    st.info("Anglers（Web版）を開いています...")
+    st.code(target_url, language=None)
+    components.html(
+        f"""
+        <script>
+        (function() {{
+            const targetUrl = {target_url_json};
+            const scriptCode = "window.location.replace(" + JSON.stringify(targetUrl) + ");";
+            try {{
+                const topDoc = window.top.document;
+                const s = topDoc.createElement("script");
+                s.textContent = scriptCode;
+                topDoc.head.appendChild(s);
+                return;
+            }} catch (e) {{}}
+            try {{
+                const parentDoc = window.parent.document;
+                const s = parentDoc.createElement("script");
+                s.textContent = scriptCode;
+                parentDoc.head.appendChild(s);
+            }} catch (e) {{}}
+        }})();
+        </script>
+        """,
+        height=0,
+    )
+
+
 def aggregate_catches(catches: list[dict]) -> tuple[dict[str, dict], list[dict]]:
     """釣果リストをポイントごとに集計し、ポイント詳細辞書とランキング配列を返す。"""
     areas_summary: dict[str, dict] = {}
@@ -188,9 +232,9 @@ def aggregate_catches(catches: list[dict]) -> tuple[dict[str, dict], list[dict]]
         info = areas_summary[area_name]
         info["count"] += 1
 
-        # Anglers側でそのポイントの全釣果一覧を開くURL
-        if info["url"] is None and area.get("id"):
-            info["url"] = f"https://anglers.jp/areas/{area['id']}"
+        # スマホでネイティブアプリ起動（クラッシュ）を避けるため、Web版リダイレクト用リンクを生成する
+        if info["url"] is None and area.get("id") is not None:
+            info["url"] = build_web_open_link(area.get("id"))
 
         if info["lat"] is None and lat is not None and lng is not None:
             info["lat"] = lat
@@ -302,6 +346,16 @@ def build_daily_chart_df(
 
 
 # --- UI構築 ---
+raw_open_area = st.query_params.get("open_area", "")
+open_area_id = (
+    raw_open_area[0]
+    if isinstance(raw_open_area, list) and raw_open_area
+    else str(raw_open_area or "")
+).strip()
+if open_area_id.isdigit():
+    render_anglers_web_redirect(open_area_id)
+    st.stop()
+
 fish_list, used_fish_fallback = get_fish_list()
 
 st.title("最近釣れているポイント検索")
@@ -407,7 +461,7 @@ if "all_catches" in st.session_state:
 
         with row1_col1:
             st.subheader("釣果ランキング")
-            st.caption("行を選択 → 地図で場所を表示 ／ 「開く」→ Anglersで釣果を見る")
+            st.caption("行を選択 → 地図で場所を表示 ／ 「開く」→ Anglers（Web版）で釣果を見る")
 
             # 行選択 = 地図で強調、リンク列 = Anglersを開く（動作を列で分ける）
             event = st.dataframe(
@@ -436,7 +490,7 @@ if "all_catches" in st.session_state:
                     point_url = areas_summary[selected_point].get("url")
                     if point_url:
                         st.link_button(
-                            f"Anglersで「{selected_point}」の釣果を見る ↗",
+                            f"Anglers（Web版）で「{selected_point}」の釣果を見る ↗",
                             point_url,
                             width="stretch",
                         )
