@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 import html
 import json
+import re
 import ssl
 import urllib.parse
 import urllib.request
@@ -18,6 +19,7 @@ st.set_page_config(page_title="Anglers ポイント検索", layout="wide")
 JST = timezone(timedelta(hours=+9), "JST")
 REQUEST_TIMEOUT = 10
 MAX_PAGES = 30
+MAX_REGION_KEYWORDS = 8
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
     "Accept": "application/json",
@@ -95,14 +97,28 @@ def parse_caught_at(caught_at_str: str | None) -> datetime | None:
     return dt.astimezone(JST)
 
 
-def fetch_catches(
+def split_region_keywords(region_keyword: str) -> list[str]:
+    """読点（、）やカンマ（,）で区切られた複数地域をOR検索用に分割する（スペース区切りはAND検索として維持）。"""
+    parts = [p.strip() for p in re.split(r"[、,，]+", region_keyword or "") if p.strip()]
+    if not parts:
+        return [""]
+    unique_keywords: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        if part not in seen:
+            seen.add(part)
+            unique_keywords.append(part)
+    return unique_keywords[:MAX_REGION_KEYWORDS]
+
+
+def _fetch_catches_single(
     fish_name: str,
-    region_keyword: str,
+    single_keyword: str,
     start_dt: datetime,
     end_dt: datetime,
 ) -> tuple[list[dict], int, bool, str | None]:
-    """Anglers APIから指定期間・魚種の釣果を新しい順に取得する。"""
-    search_query = f"{fish_name} {region_keyword}".strip()
+    """Anglers APIから単一キーワードの釣果を新しい順に取得する。"""
+    search_query = f"{fish_name} {single_keyword}".strip()
     query = urllib.parse.quote(search_query)
 
     all_catches: list[dict] = []
@@ -161,6 +177,110 @@ def fetch_catches(
         and error_message is None
     )
     return all_catches, fetched_pages, hit_page_limit, error_message
+
+
+def fetch_catches(
+    fish_name: str,
+    region_keyword: str,
+    start_dt: datetime,
+    end_dt: datetime,
+) -> tuple[list[dict], int, bool, str | None]:
+    """Anglers APIから指定期間・魚種の釣果を取得する（読点・カンマ区切りで複数地域のOR検索に対応）。"""
+    keywords = split_region_keywords(region_keyword)
+    combined_catches: list[dict] = []
+    seen_ids: set[object] = set()
+    total_pages = 0
+    any_hit_limit = False
+    errors: list[str] = []
+
+    for kw in keywords:
+        catches, pages, hit_limit, err = _fetch_catches_single(fish_name, kw, start_dt, end_dt)
+        total_pages += pages
+        any_hit_limit = any_hit_limit or hit_limit
+        if err:
+            errors.append(f"[{kw}] {err}" if kw else err)
+        for catch in catches:
+            catch_id = catch.get("id")
+            if catch_id is not None:
+                if catch_id in seen_ids:
+                    continue
+                seen_ids.add(catch_id)
+            combined_catches.append(catch)
+
+    if len(keywords) > 1:
+        min_dt = datetime.min.replace(tzinfo=JST)
+        combined_catches.sort(
+            key=lambda c: parse_caught_at(c.get("caught_at")) or min_dt,
+            reverse=True,
+        )
+
+    combined_error = " / ".join(errors) if errors else None
+    return combined_catches, total_pages, any_hit_limit, combined_error
+
+
+def inject_ios_input_tap_fix() -> None:
+    """iOS Safariのiframe内でst.text_inputが2回タップ必要になる問題を防ぐタッチフォーカス補助を注入する。"""
+    components.html(
+        """
+        <script>
+        (function() {
+            try {
+                const parentWin = window.parent;
+                const parentDoc = parentWin.document;
+                if (!parentDoc || parentWin.__iosInputTapFixInstalled) return;
+                parentWin.__iosInputTapFixInstalled = true;
+
+                let startX = 0;
+                let startY = 0;
+                let moved = false;
+
+                parentDoc.addEventListener("touchstart", function(e) {
+                    if (e.touches && e.touches.length === 1) {
+                        startX = e.touches[0].clientX;
+                        startY = e.touches[0].clientY;
+                        moved = false;
+                    } else {
+                        moved = true;
+                    }
+                }, { passive: true });
+
+                parentDoc.addEventListener("touchmove", function(e) {
+                    if (!e.touches || e.touches.length !== 1) {
+                        moved = true;
+                        return;
+                    }
+                    if (
+                        Math.abs(e.touches[0].clientX - startX) > 10 ||
+                        Math.abs(e.touches[0].clientY - startY) > 10
+                    ) {
+                        moved = true;
+                    }
+                }, { passive: true });
+
+                parentDoc.addEventListener("touchend", function(e) {
+                    if (moved) return;
+                    const target = e.target;
+                    if (!target || typeof target.closest !== "function") return;
+                    if (target.closest("button")) return;
+
+                    const root = target.closest(
+                        '[data-testid="stTextInputRootElement"], div[data-baseweb="input"]'
+                    );
+                    if (!root) return;
+
+                    const input = root.querySelector("input:not([disabled]):not([readonly])");
+                    if (!input) return;
+
+                    if (parentDoc.activeElement !== input) {
+                        input.focus();
+                    }
+                }, { passive: true });
+            } catch (err) {}
+        })();
+        </script>
+        """,
+        height=0,
+    )
 
 
 def build_web_open_link(area_id: object) -> str | None:
@@ -361,12 +481,18 @@ fish_list, used_fish_fallback = get_fish_list()
 st.title("最近釣れているポイント検索")
 st.markdown("指定した魚種が指定期間内でよく釣れている場所を地図とランキングで表示します。")
 
-# iOSのSafariでテキスト入力枠をタップした際に2回タップしないとキーボードが出ないバグの回避策
+# iOSのSafariでテキスト入力枠の自動ズームや2回タップ現象を抑えるCSS
 st.html("""
 <style>
 div[data-baseweb="input"] input,
 div[data-baseweb="select"] input {
     cursor: text !important;
+}
+@media (hover: none) and (pointer: coarse) {
+    div[data-baseweb="input"] input,
+    div[data-baseweb="select"] input {
+        font-size: 16px !important;
+    }
 }
 </style>
 """)
@@ -387,7 +513,11 @@ with st.form("search_form"):
         )
 
     with col2:
-        region_keyword = st.text_input("地域・キーワード (任意)", value="")
+        region_keyword = st.text_input(
+            "地域・キーワード (任意)",
+            value="",
+            placeholder="例: 関東 ／ 神奈川、千葉（「、」区切りで複数地域OK）",
+        )
 
     # 期間選択（日数指定）
     days_to_search = st.number_input(
@@ -520,3 +650,5 @@ if "all_catches" in st.session_state:
                     searched_end_date,
                 )
                 st.line_chart(df_chart)
+
+inject_ios_input_tap_fix()
