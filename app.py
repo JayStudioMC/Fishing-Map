@@ -3,8 +3,12 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 import html
 import json
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 import re
 import ssl
+import time
 import urllib.parse
 import urllib.request
 
@@ -17,6 +21,8 @@ from streamlit_folium import st_folium
 st.set_page_config(page_title="Anglers ポイント検索", layout="wide")
 
 JST = timezone(timedelta(hours=+9), "JST")
+LOG_DIR = Path(__file__).resolve().parent / "logs"
+LOG_FILE = LOG_DIR / "app.log"
 REQUEST_TIMEOUT = 10
 MAX_PAGES = 30
 MAX_REGION_KEYWORDS = 8
@@ -31,6 +37,48 @@ FALLBACK_FISH_LIST = [
     "メバル (めばる)",
     "青物 (あおもの)",
 ]
+
+
+class JSTFormatter(logging.Formatter):
+    """サーバーのタイムゾーンに依存せず日本時間(JST)でログ時刻を出力するフォーマッタ。"""
+
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
+        dt = datetime.fromtimestamp(record.created, JST)
+        return dt.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + " JST"
+
+
+def setup_logger() -> logging.Logger:
+    """ファイル（logs/app.log）と標準エラー出力（Streamlit Cloud Logs）の両方に記録するロガーを初期化する。"""
+    app_logger = logging.getLogger("fishing_map")
+    if getattr(app_logger, "_configured", False):
+        return app_logger
+
+    app_logger.setLevel(logging.INFO)
+    app_logger.propagate = False
+    formatter = JSTFormatter("%(asctime)s [%(levelname)s] %(funcName)s:%(lineno)d - %(message)s")
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+    app_logger.addHandler(stream_handler)
+
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            LOG_FILE,
+            maxBytes=1_000_000,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        app_logger.addHandler(file_handler)
+    except OSError as e:
+        app_logger.warning("ログファイル初期化をスキップしました: %s", e)
+
+    app_logger._configured = True  # type: ignore[attr-defined]
+    return app_logger
+
+
+logger = setup_logger()
 
 
 def kata_to_hira(text: str) -> str:
@@ -68,6 +116,7 @@ def _fetch_fish_list_cached() -> list[str]:
     ]
     if not result:
         raise ValueError("有効な魚種データが取得できませんでした。")
+    logger.info("魚種一覧をAPIから取得しました (count=%d)", len(result))
     return result
 
 
@@ -76,6 +125,7 @@ def get_fish_list() -> tuple[list[str], bool]:
     try:
         return _fetch_fish_list_cached(), False
     except Exception:
+        logger.exception("魚種一覧の取得に失敗したためフォールバックリストを使用します")
         return FALLBACK_FISH_LIST, True
 
 
@@ -135,6 +185,7 @@ def _fetch_catches_single(
             data = fetch_json(url)
             fetched_pages += 1
         except Exception as e:
+            logger.exception("釣果データ取得エラー (query=%s, page=%d, url=%s)", search_query, page, url)
             error_message = f"データ取得エラー: {e}"
             break
 
@@ -187,6 +238,14 @@ def fetch_catches(
 ) -> tuple[list[dict], int, bool, str | None]:
     """Anglers APIから指定期間・魚種の釣果を取得する（読点・カンマ区切りで複数地域のOR検索に対応）。"""
     keywords = split_region_keywords(region_keyword)
+    start_time = time.monotonic()
+    logger.info(
+        "釣果検索開始 (fish=%s, keywords=%s, start=%s, end=%s)",
+        fish_name,
+        keywords,
+        start_dt.isoformat(),
+        end_dt.isoformat(),
+    )
     combined_catches: list[dict] = []
     seen_ids: set[object] = set()
     total_pages = 0
@@ -215,6 +274,16 @@ def fetch_catches(
         )
 
     combined_error = " / ".join(errors) if errors else None
+    logger.info(
+        "釣果検索完了 (fish=%s, keywords=%s, catches=%d, pages=%d, hit_limit=%s, has_error=%s, elapsed=%.2fs)",
+        fish_name,
+        keywords,
+        len(combined_catches),
+        total_pages,
+        any_hit_limit,
+        combined_error is not None,
+        time.monotonic() - start_time,
+    )
     return combined_catches, total_pages, any_hit_limit, combined_error
 
 
@@ -466,23 +535,28 @@ def build_daily_chart_df(
 
 
 # --- UI構築 ---
-raw_open_area = st.query_params.get("open_area", "")
-open_area_id = (
-    raw_open_area[0]
-    if isinstance(raw_open_area, list) and raw_open_area
-    else str(raw_open_area or "")
-).strip()
-if open_area_id.isdigit():
-    render_anglers_web_redirect(open_area_id)
-    st.stop()
+def run_app() -> None:
+    """メインUIを描画・実行する。"""
+    raw_open_area = st.query_params.get("open_area", "")
+    open_area_id = (
+        raw_open_area[0]
+        if isinstance(raw_open_area, list) and raw_open_area
+        else str(raw_open_area or "")
+    ).strip()
+    if open_area_id.isdigit():
+        logger.info("Anglers Web版へリダイレクトします (area_id=%s)", open_area_id)
+        render_anglers_web_redirect(open_area_id)
+        st.stop()
+    elif open_area_id:
+        logger.warning("不正な open_area パラメータを無視しました: %r", raw_open_area)
 
-fish_list, used_fish_fallback = get_fish_list()
+    fish_list, used_fish_fallback = get_fish_list()
 
-st.title("最近釣れているポイント検索")
-st.markdown("指定した魚種が指定期間内でよく釣れている場所を地図とランキングで表示します。")
+    st.title("最近釣れているポイント検索")
+    st.markdown("指定した魚種が指定期間内でよく釣れている場所を地図とランキングで表示します。")
 
-# iOSのSafariでテキスト入力枠の自動ズームや2回タップ現象を抑えるCSS
-st.html("""
+    # iOSのSafariでテキスト入力枠の自動ズームや2回タップ現象を抑えるCSS
+    st.html("""
 <style>
 div[data-baseweb="input"] input,
 div[data-baseweb="select"] input {
@@ -497,158 +571,166 @@ div[data-baseweb="select"] input {
 </style>
 """)
 
-if used_fish_fallback:
-    st.caption("※魚種一覧の読み込みに失敗したため、主要な魚種のみ表示しています。")
+    if used_fish_fallback:
+        st.caption("※魚種一覧の読み込みに失敗したため、主要な魚種のみ表示しています。")
 
-# 検索フォームを st.form で囲むことで、スマホのキーボードの「確定/Go」ボタンで直接検索できるようにする
-with st.form("search_form"):
-    col1, col2 = st.columns([2, 2])
+    # 検索フォームを st.form で囲むことで、スマホのキーボードの「確定/Go」ボタンで直接検索できるようにする
+    with st.form("search_form"):
+        col1, col2 = st.columns([2, 2])
 
-    with col1:
-        selected_fish = st.selectbox(
-            "魚種 (入力して検索可能)",
-            fish_list,
-            index=None,
-            placeholder="魚種を選択してください",
-        )
-
-    with col2:
-        region_keyword = st.text_input(
-            "地域・キーワード (任意)",
-            value="",
-            placeholder="例: 関東 ／ 神奈川、千葉（「、」区切りで複数地域OK）",
-        )
-
-    # 期間選択（日数指定）
-    days_to_search = st.number_input(
-        "収集する日数 (今日から遡る日数)",
-        min_value=1,
-        max_value=100,
-        value=14,
-        step=1,
-    )
-
-    # フォームの送信ボタン
-    search_button = st.form_submit_button("検索する", width="stretch")
-
-if search_button:
-    if not selected_fish:
-        st.error("魚種を選択してください！")
-    else:
-        actual_fish_name = extract_fish_name(selected_fish)
-        end_datetime = datetime.now(JST)
-        start_datetime = end_datetime - timedelta(days=int(days_to_search))
-
-        with st.spinner(f"Anglersから過去 {days_to_search} 日間のデータを集計中...（数秒かかります）"):
-            all_catches, page_count, hit_page_limit, fetch_error = fetch_catches(
-                actual_fish_name,
-                region_keyword,
-                start_datetime,
-                end_datetime,
+        with col1:
+            selected_fish = st.selectbox(
+                "魚種 (入力して検索可能)",
+                fish_list,
+                index=None,
+                placeholder="魚種を選択してください",
             )
 
-        st.session_state["all_catches"] = all_catches
-        st.session_state["page_count"] = page_count
-        st.session_state["hit_page_limit"] = hit_page_limit
-        st.session_state["fetch_error"] = fetch_error
-        st.session_state["searched_days"] = int(days_to_search)
-        st.session_state["searched_fish"] = actual_fish_name
-        st.session_state["searched_start_date"] = start_datetime.date()
-        st.session_state["searched_end_date"] = end_datetime.date()
-        st.session_state["search_id"] = st.session_state.get("search_id", 0) + 1
+        with col2:
+            region_keyword = st.text_input(
+                "地域・キーワード (任意)",
+                value="",
+                placeholder="例: 関東 ／ 神奈川、千葉（「、」区切りで複数地域OK）",
+            )
 
-if "all_catches" in st.session_state:
-    all_catches = st.session_state["all_catches"]
-    page_count = st.session_state["page_count"]
-    hit_page_limit = st.session_state.get("hit_page_limit", False)
-    fetch_error = st.session_state.get("fetch_error")
-    searched_days = st.session_state.get("searched_days", 14)
-    searched_fish = st.session_state.get("searched_fish", "")
-    searched_start_date = st.session_state.get(
-        "searched_start_date", datetime.now(JST).date() - timedelta(days=searched_days)
-    )
-    searched_end_date = st.session_state.get("searched_end_date", datetime.now(JST).date())
-    search_id = st.session_state.get("search_id", 0)
+        # 期間選択（日数指定）
+        days_to_search = st.number_input(
+            "収集する日数 (今日から遡る日数)",
+            min_value=1,
+            max_value=100,
+            value=14,
+            step=1,
+        )
 
-    if fetch_error:
-        if all_catches:
-            st.warning(f"一部のデータ取得中にエラーが発生しました（取得済みの釣果のみ表示します）: {fetch_error}")
+        # フォームの送信ボタン
+        search_button = st.form_submit_button("検索する", width="stretch")
+
+    if search_button:
+        if not selected_fish:
+            logger.info("魚種未選択のまま検索ボタンが押されました")
+            st.error("魚種を選択してください！")
         else:
-            st.error(fetch_error)
+            actual_fish_name = extract_fish_name(selected_fish)
+            end_datetime = datetime.now(JST)
+            start_datetime = end_datetime - timedelta(days=int(days_to_search))
 
-    if not all_catches:
-        if not fetch_error:
-            st.warning("指定された期間の釣果は見つかりませんでした。")
-    else:
-        st.success(f"釣果を {len(all_catches)} 件 取得しました！ (API探索ページ数: {page_count})")
-        if hit_page_limit:
-            st.caption(f"※検索件数が多いため、最新 {MAX_PAGES} ページ分までを集計しています。")
-
-        areas_summary, ranking_data = aggregate_catches(all_catches)
-
-        row1_col1, row1_col2 = st.columns([2, 3])
-        selected_point: str | None = None
-
-        with row1_col1:
-            st.subheader("釣果ランキング")
-            st.caption("行を選択 → 地図で場所を表示 ／ 「開く」→ Anglers（Web版）で釣果を見る")
-
-            # 行選択 = 地図で強調、リンク列 = Anglersを開く（動作を列で分ける）
-            event = st.dataframe(
-                ranking_data,
-                key=f"ranking_table_{search_id}",
-                width="stretch",
-                hide_index=True,
-                on_select="rerun",
-                selection_mode="single-row",
-                column_config={
-                    "ポイント名": st.column_config.TextColumn("ポイント名"),
-                    "釣果数": st.column_config.NumberColumn("釣果数", width="small"),
-                    "Anglers": st.column_config.LinkColumn(
-                        "Anglers", display_text="開く ↗", width="small"
-                    ),
-                },
-            )
-
-            selected_rows = get_selected_rows(event)
-            if selected_rows:
-                selected_idx = selected_rows[0]
-                if 0 <= selected_idx < len(ranking_data):
-                    selected_point = ranking_data[selected_idx]["ポイント名"]
-                    st.info(f"選択中: {selected_point}")
-                    # スマホでも押しやすい大きめのボタン
-                    point_url = areas_summary[selected_point].get("url")
-                    if point_url:
-                        st.link_button(
-                            f"Anglers（Web版）で「{selected_point}」の釣果を見る ↗",
-                            point_url,
-                            width="stretch",
-                        )
-
-        with row1_col2:
-            st.subheader("ポイントマップ (OpenStreetMap)")
-            m = build_map(areas_summary, ranking_data, selected_point)
-            if m is not None:
-                # returned_objects=[] で地図操作時の不要な再実行を防止し、キーで選択変更時のフォーカスを確実にする
-                st_folium(
-                    m,
-                    key=f"map_{search_id}_{selected_point or 'all'}",
-                    use_container_width=True,
-                    height=500,
-                    returned_objects=[],
+            with st.spinner(f"Anglersから過去 {days_to_search} 日間のデータを集計中...（数秒かかります）"):
+                all_catches, page_count, hit_page_limit, fetch_error = fetch_catches(
+                    actual_fish_name,
+                    region_keyword,
+                    start_datetime,
+                    end_datetime,
                 )
+
+            st.session_state["all_catches"] = all_catches
+            st.session_state["page_count"] = page_count
+            st.session_state["hit_page_limit"] = hit_page_limit
+            st.session_state["fetch_error"] = fetch_error
+            st.session_state["searched_days"] = int(days_to_search)
+            st.session_state["searched_fish"] = actual_fish_name
+            st.session_state["searched_start_date"] = start_datetime.date()
+            st.session_state["searched_end_date"] = end_datetime.date()
+            st.session_state["search_id"] = st.session_state.get("search_id", 0) + 1
+
+    if "all_catches" in st.session_state:
+        all_catches = st.session_state["all_catches"]
+        page_count = st.session_state["page_count"]
+        hit_page_limit = st.session_state.get("hit_page_limit", False)
+        fetch_error = st.session_state.get("fetch_error")
+        searched_days = st.session_state.get("searched_days", 14)
+        searched_fish = st.session_state.get("searched_fish", "")
+        searched_start_date = st.session_state.get(
+            "searched_start_date", datetime.now(JST).date() - timedelta(days=searched_days)
+        )
+        searched_end_date = st.session_state.get("searched_end_date", datetime.now(JST).date())
+        search_id = st.session_state.get("search_id", 0)
+
+        if fetch_error:
+            if all_catches:
+                st.warning(f"一部のデータ取得中にエラーが発生しました（取得済みの釣果のみ表示します）: {fetch_error}")
             else:
-                st.info("位置情報付きの釣果がありませんでした。")
+                st.error(fetch_error)
 
-            if selected_point and selected_point in areas_summary:
-                st.divider()
-                title_fish = f"{searched_fish} / " if searched_fish else ""
-                st.subheader(f"{selected_point} の釣果推移（{title_fish}過去 {searched_days} 日間）")
-                df_chart = build_daily_chart_df(
-                    areas_summary[selected_point]["daily_counts"],
-                    searched_start_date,
-                    searched_end_date,
+        if not all_catches:
+            if not fetch_error:
+                st.warning("指定された期間の釣果は見つかりませんでした。")
+        else:
+            st.success(f"釣果を {len(all_catches)} 件 取得しました！ (API探索ページ数: {page_count})")
+            if hit_page_limit:
+                st.caption(f"※検索件数が多いため、最新 {MAX_PAGES} ページ分までを集計しています。")
+
+            areas_summary, ranking_data = aggregate_catches(all_catches)
+
+            row1_col1, row1_col2 = st.columns([2, 3])
+            selected_point: str | None = None
+
+            with row1_col1:
+                st.subheader("釣果ランキング")
+                st.caption("行を選択 → 地図で場所を表示 ／ 「開く」→ Anglers（Web版）で釣果を見る")
+
+                # 行選択 = 地図で強調、リンク列 = Anglersを開く（動作を列で分ける）
+                event = st.dataframe(
+                    ranking_data,
+                    key=f"ranking_table_{search_id}",
+                    width="stretch",
+                    hide_index=True,
+                    on_select="rerun",
+                    selection_mode="single-row",
+                    column_config={
+                        "ポイント名": st.column_config.TextColumn("ポイント名"),
+                        "釣果数": st.column_config.NumberColumn("釣果数", width="small"),
+                        "Anglers": st.column_config.LinkColumn(
+                            "Anglers", display_text="開く ↗", width="small"
+                        ),
+                    },
                 )
-                st.line_chart(df_chart)
 
-inject_ios_input_tap_fix()
+                selected_rows = get_selected_rows(event)
+                if selected_rows:
+                    selected_idx = selected_rows[0]
+                    if 0 <= selected_idx < len(ranking_data):
+                        selected_point = ranking_data[selected_idx]["ポイント名"]
+                        st.info(f"選択中: {selected_point}")
+                        # スマホでも押しやすい大きめのボタン
+                        point_url = areas_summary[selected_point].get("url")
+                        if point_url:
+                            st.link_button(
+                                f"Anglers（Web版）で「{selected_point}」の釣果を見る ↗",
+                                point_url,
+                                width="stretch",
+                            )
+
+            with row1_col2:
+                st.subheader("ポイントマップ (OpenStreetMap)")
+                m = build_map(areas_summary, ranking_data, selected_point)
+                if m is not None:
+                    # returned_objects=[] で地図操作時の不要な再実行を防止し、キーで選択変更時のフォーカスを確実にする
+                    st_folium(
+                        m,
+                        key=f"map_{search_id}_{selected_point or 'all'}",
+                        use_container_width=True,
+                        height=500,
+                        returned_objects=[],
+                    )
+                else:
+                    st.info("位置情報付きの釣果がありませんでした。")
+
+                if selected_point and selected_point in areas_summary:
+                    st.divider()
+                    title_fish = f"{searched_fish} / " if searched_fish else ""
+                    st.subheader(f"{selected_point} の釣果推移（{title_fish}過去 {searched_days} 日間）")
+                    df_chart = build_daily_chart_df(
+                        areas_summary[selected_point]["daily_counts"],
+                        searched_start_date,
+                        searched_end_date,
+                    )
+                    st.line_chart(df_chart)
+
+    inject_ios_input_tap_fix()
+
+
+try:
+    run_app()
+except Exception:
+    logger.exception("アプリ実行中に予期しない例外が発生しました")
+    raise
